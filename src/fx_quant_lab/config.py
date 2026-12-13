@@ -70,6 +70,9 @@ class ExecutionConfig(BaseModel):
     initial_capital: float = Field(default=1_000_000.0, gt=0.0)
     slippage_pips: float = Field(default=0.1, ge=0.0)
     paper_fills_path: Path = Path("logs/paper_fills.jsonl")
+    paper_state_path: Path = Path("logs/paper_state.json")
+    risk_state_path: Path = Path("logs/risk_state.json")
+    warmup_bars: int = Field(default=200, ge=0)
 
 
 class Settings(BaseModel):

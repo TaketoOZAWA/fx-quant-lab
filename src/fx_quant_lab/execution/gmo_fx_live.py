@@ -121,10 +121,17 @@ class GmoFxLiveExecutor(BaseExecutor):
         )
         return order_id
 
+    async def close_position(self, symbol: str, reason: str) -> None:
+        """Close all open positions for a single symbol via `/v1/closeBulkOrder`."""
+        await self._close_positions(reason=reason, target_symbol=symbol)
+
     async def close_all_positions(self, reason: str) -> None:
         """Flatten all open positions via `/v1/closeBulkOrder` (FR-13)."""
+        await self._close_positions(reason=reason, target_symbol=None)
+
+    async def _close_positions(self, *, reason: str, target_symbol: str | None) -> None:
         self._assert_live_enabled()
-        self._logger.warning("live_kill_switch_triggered", reason=reason)
+        self._logger.warning("live_close_positions", reason=reason, symbol=target_symbol or "ALL")
         path = "/v1/openPositions"
         headers = build_gmo_auth_headers(
             api_key=self._api_key,
@@ -141,6 +148,8 @@ class GmoFxLiveExecutor(BaseExecutor):
         totals: dict[tuple[str, str], int] = {}
         for row in rows:
             sym = str(row["symbol"])
+            if target_symbol is not None and sym != target_symbol:
+                continue
             close_side = "SELL" if str(row["side"]).upper() == "BUY" else "BUY"
             totals[(sym, close_side)] = totals.get((sym, close_side), 0) + int(float(row["size"]))
 

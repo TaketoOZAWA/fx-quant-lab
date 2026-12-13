@@ -15,6 +15,7 @@ from fx_quant_lab.execution.risk import PositionSizer, RiskManager
 from fx_quant_lab.execution.runner import TradingRunner
 from fx_quant_lab.models.market import OHLCBar, Tick
 from fx_quant_lab.monitoring.notifier import BaseNotifier
+from fx_quant_lab.research.strategies import MovingAverageCrossStrategy
 from fx_quant_lab.research.strategy import BaseStrategy
 
 
@@ -36,8 +37,9 @@ class RecordingNotifier(BaseNotifier):
 
 
 class StreamConnector(BaseMarketDataConnector):
-    def __init__(self, ticks: list[Tick]) -> None:
+    def __init__(self, ticks: list[Tick], historical: list[OHLCBar] | None = None) -> None:
         self._ticks = ticks
+        self._historical = historical or []
         self.closed = False
 
     @property
@@ -52,7 +54,7 @@ class StreamConnector(BaseMarketDataConnector):
     async def fetch_historical_bars(
         self, symbol: str, timeframe: str, start_utc: datetime, end_utc: datetime
     ) -> list[OHLCBar]:
-        return []
+        return [b for b in self._historical if b.symbol == symbol]
 
     async def close(self) -> None:
         self.closed = True
@@ -114,3 +116,86 @@ async def test_trading_runner_executes_paper_order_and_triggers_kill_switch() ->
     levels = [lvl for lvl, _, _ in notifier.events]
     assert "INFO" in levels
     assert "CRITICAL" in levels
+
+
+@pytest.mark.asyncio
+async def test_trading_runner_closes_position_on_flat_signal_and_uses_warmup() -> None:
+    t0 = datetime(2026, 5, 11, 10, 0, 0, tzinfo=UTC)
+
+    class BuyThenFlatStrategy(BaseStrategy):
+        @property
+        def name(self) -> str:
+            return "buy_then_flat"
+
+        def generate_signals(self, bars: pl.DataFrame) -> pl.DataFrame:
+            # Emit 1 on first completed bar, then 0 (flat) on subsequent bars
+            sigs = [1 if i == 0 else 0 for i in range(bars.height)]
+            return bars.with_columns(pl.Series("signal", sigs, dtype=pl.Int8))
+
+    ticks = [
+        Tick(symbol="USD_JPY", timestamp=t0 + timedelta(seconds=10), bid=150.00, ask=150.01),
+        Tick(
+            symbol="USD_JPY",
+            timestamp=t0 + timedelta(minutes=1, seconds=10),
+            bid=150.20,
+            ask=150.21,
+        ),
+        Tick(
+            symbol="USD_JPY",
+            timestamp=t0 + timedelta(minutes=2, seconds=10),
+            bid=150.30,
+            ask=150.31,
+        ),
+    ]
+    executor = PaperExecutor(initial_capital=1_000_000.0, slippage_pips=0.0)
+    notifier = RecordingNotifier()
+    runner = TradingRunner(
+        connector=StreamConnector(ticks),
+        strategy=BuyThenFlatStrategy(),
+        executor=executor,
+        risk_manager=RiskManager(1_000_000.0, start_utc=t0),
+        sizer=PositionSizer(),
+        symbols=["USD_JPY"],
+        timeframe="1m",
+        notifier=notifier,
+    )
+    await runner.run()
+
+    assert executor.positions == {}
+    assert len(executor.fills) == 2
+    assert executor.fills[1].action == "CLOSE"
+    assert executor.fills[1].reason == "signal_flat"
+
+    # Warmup preload enables MovingAverageCrossStrategy(3, 5) to fire immediately
+    hist_bars = [
+        OHLCBar(
+            symbol="USD_JPY",
+            timeframe="1m",
+            timestamp=t0 - timedelta(minutes=6 - i),
+            open=150.0 + i * 0.1,
+            high=150.05 + i * 0.1,
+            low=149.95 + i * 0.1,
+            close=150.0 + i * 0.1,
+            tick_volume=10,
+            spread_mean=0.01,
+            spread_max=0.01,
+        )
+        for i in range(6)
+    ]
+    live_ticks = [
+        Tick(symbol="USD_JPY", timestamp=t0 + timedelta(seconds=10), bid=151.00, ask=151.01),
+    ]
+    warmup_exec = PaperExecutor(initial_capital=1_000_000.0, slippage_pips=0.0)
+    warmup_runner = TradingRunner(
+        connector=StreamConnector(live_ticks, historical=hist_bars),
+        strategy=MovingAverageCrossStrategy(fast_window=3, slow_window=5),
+        executor=warmup_exec,
+        risk_manager=RiskManager(1_000_000.0, start_utc=t0),
+        sizer=PositionSizer(),
+        symbols=["USD_JPY"],
+        timeframe="1m",
+    )
+    loaded = await warmup_runner.preload_bars(lookback_bars=10)
+    assert loaded == 6
+    await warmup_runner.run()
+    assert "USD_JPY" in warmup_exec.positions

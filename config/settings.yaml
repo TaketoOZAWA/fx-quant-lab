@@ -52,3 +52,6 @@ execution:
   initial_capital: 1000000.0
   slippage_pips: 0.1
   paper_fills_path: logs/paper_fills.jsonl
+  paper_state_path: logs/paper_state.json
+  risk_state_path: logs/risk_state.json
+  warmup_bars: 200
