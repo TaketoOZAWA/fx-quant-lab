@@ -1,0 +1,54 @@
+# fx-quant-lab configuration (FR-02, NFR-01, NFR-02)
+
+app:
+  name: fx-quant-lab
+  timezone_storage: UTC
+  timezone_display: Asia/Tokyo
+
+market_data:
+  provider: gmo_fx
+  symbols:
+    - USD_JPY
+    - EUR_JPY
+    - EUR_USD
+  timeframes:
+    - 1m
+    - 5m
+    - 15m
+    - 1h
+  websocket:
+    reconnect_initial_delay_sec: 1.0
+    reconnect_max_delay_sec: 60.0
+    reconnect_backoff_factor: 2.0
+    ping_interval_sec: 20.0
+    ping_timeout_sec: 10.0
+  validation:
+    max_spread_pips: 50.0
+    max_price_jump_pct: 0.05
+
+storage:
+  base_dir: data
+  ticks_dir: data/ticks
+  bars_dir: data/bars
+  duckdb_path: data/fx_quant_lab.duckdb
+
+logging:
+  level: INFO
+  json_output: true
+  log_dir: logs
+
+risk:
+  risk_per_trade_pct: 0.01
+  atr_window: 14
+  atr_stop_multiplier: 2.0
+  max_daily_loss_pct: 0.03
+  max_drawdown_pct: 0.10
+  min_size_units: 100.0
+  max_size_units: 100000.0
+  size_step_units: 100.0
+
+execution:
+  mode: paper
+  initial_capital: 1000000.0
+  slippage_pips: 0.1
+  paper_fills_path: logs/paper_fills.jsonl
