@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from fx_quant_lab.execution.base import BaseExecutor
@@ -54,15 +56,66 @@ class PaperExecutor(BaseExecutor):
         initial_capital: float = 1_000_000.0,
         slippage_pips: float = 0.1,
         fills_log_path: Path | None = None,
+        state_path: Path | None = None,
     ) -> None:
         self._initial_capital = initial_capital
         self._realized_pnl = 0.0
         self._slippage_pips = slippage_pips
         self._fills_log_path = fills_log_path
+        self._state_path = state_path
         self._positions: dict[str, PaperPosition] = {}
         self._latest_ticks: dict[str, Tick] = {}
         self._fills: list[PaperFill] = []
         self._logger = get_logger(__name__)
+        if self._state_path is not None and self._state_path.exists():
+            self._load_state(self._state_path)
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "initial_capital": self._initial_capital,
+            "realized_pnl": self._realized_pnl,
+            "positions": {
+                sym: {
+                    "symbol": pos.symbol,
+                    "side": pos.side.value,
+                    "size_units": pos.size_units,
+                    "entry_price": pos.entry_price,
+                    "entry_time": pos.entry_time.isoformat(),
+                }
+                for sym, pos in self._positions.items()
+            },
+        }
+        tmp_path = self._state_path.with_name(f".{self._state_path.name}.{uuid4().hex}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _load_state(self, path: Path) -> None:
+        raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        self._initial_capital = float(raw.get("initial_capital", self._initial_capital))
+        self._realized_pnl = float(raw.get("realized_pnl", 0.0))
+        positions_raw = raw.get("positions", {})
+        if isinstance(positions_raw, dict):
+            for sym, p in positions_raw.items():
+                self._positions[str(sym)] = PaperPosition(
+                    symbol=str(p["symbol"]),
+                    side=OrderSide(str(p["side"])),
+                    size_units=float(p["size_units"]),
+                    entry_price=float(p["entry_price"]),
+                    entry_time=datetime.fromisoformat(str(p["entry_time"])).astimezone(UTC),
+                )
+        self._logger.info(
+            "paper_state_restored",
+            path=str(path),
+            realized_pnl=self._realized_pnl,
+            open_positions=len(self._positions),
+        )
 
     @property
     def positions(self) -> dict[str, PaperPosition]:
@@ -132,6 +185,7 @@ class PaperExecutor(BaseExecutor):
             realized_pnl=pnl,
             reason=reason,
         )
+        self._save_state()
         return pnl
 
     async def submit_signal(self, signal: Signal, size_lots: float) -> str:
@@ -177,7 +231,11 @@ class PaperExecutor(BaseExecutor):
             size_units=size_lots,
             fill_price=price,
         )
+        self._save_state()
         return order_id
+
+    async def close_position(self, symbol: str, reason: str) -> None:
+        self._close_symbol(symbol, reason=reason)
 
     async def close_all_positions(self, reason: str) -> None:
         for symbol in list(self._positions.keys()):

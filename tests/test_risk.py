@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -56,3 +57,21 @@ def test_risk_manager_triggers_daily_loss_and_mdd_kill_switches() -> None:
     assert d3.trading_allowed is False
     assert d3.kill_switch_triggered is True
     assert d3.reason is not None and "max_drawdown_exceeded" in d3.reason
+
+
+def test_risk_manager_persists_and_restores_state(tmp_path: Path) -> None:
+    state_path = tmp_path / "risk_state.json"
+    cfg = RiskConfig(max_daily_loss_pct=0.03, max_drawdown_pct=0.10)
+    day1 = datetime(2026, 5, 11, 10, 0, tzinfo=UTC)
+
+    rm1 = RiskManager(1_000_000.0, cfg, start_utc=day1, state_path=state_path)
+    rm1.evaluate(1_150_000.0, now_utc=day1)  # Updates peak equity
+    rm1.evaluate(950_000.0, now_utc=day1)  # Triggers kill-switch
+    assert rm1.is_halted is True
+    assert state_path.exists()
+
+    # Restarted instance must remember peak_equity and halted status
+    rm2 = RiskManager(1_000_000.0, cfg, start_utc=day1, state_path=state_path)
+    assert rm2.peak_equity == pytest.approx(1_150_000.0)
+    assert rm2.is_halted is True
+    assert rm2.halt_reason is not None

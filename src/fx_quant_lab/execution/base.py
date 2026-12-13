@@ -15,5 +15,9 @@ class BaseExecutor(ABC):
         """Submit an order derived from a strategy signal and return an order ID."""
 
     @abstractmethod
+    async def close_position(self, symbol: str, reason: str) -> None:
+        """Close the open position for a specific symbol (e.g., flat signal exit)."""
+
+    @abstractmethod
     async def close_all_positions(self, reason: str) -> None:
         """Emergency kill-switch action to flatten all open positions (FR-13)."""
