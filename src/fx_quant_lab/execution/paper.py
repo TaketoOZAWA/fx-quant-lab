@@ -1,0 +1,184 @@
+"""Paper-trading executor simulating realistic Bid/Ask + slippage fills (FR-11, FR-14)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from fx_quant_lab.execution.base import BaseExecutor
+from fx_quant_lab.logging import get_logger
+from fx_quant_lab.models.market import OrderSide, Signal, Tick
+from fx_quant_lab.research.backtest import infer_pip_size
+
+
+@dataclass(slots=True)
+class PaperPosition:
+    """Open virtual FX position."""
+
+    symbol: str
+    side: OrderSide
+    size_units: float
+    entry_price: float
+    entry_time: datetime
+
+    def unrealized_pnl(self, tick: Tick) -> float:
+        mark_price = tick.bid if self.side == OrderSide.BUY else tick.ask
+        direction = 1.0 if self.side == OrderSide.BUY else -1.0
+        return direction * (mark_price - self.entry_price) * self.size_units
+
+
+@dataclass(frozen=True, slots=True)
+class PaperFill:
+    """Recorded virtual fill event."""
+
+    order_id: str
+    symbol: str
+    action: str
+    side: str
+    size_units: float
+    fill_price: float
+    timestamp_utc: str
+    realized_pnl: float
+    reason: str = ""
+
+
+class PaperExecutor(BaseExecutor):
+    """In-memory + JSONL paper-trading simulator using live Bid/Ask ticks (FR-11)."""
+
+    def __init__(
+        self,
+        *,
+        initial_capital: float = 1_000_000.0,
+        slippage_pips: float = 0.1,
+        fills_log_path: Path | None = None,
+    ) -> None:
+        self._initial_capital = initial_capital
+        self._realized_pnl = 0.0
+        self._slippage_pips = slippage_pips
+        self._fills_log_path = fills_log_path
+        self._positions: dict[str, PaperPosition] = {}
+        self._latest_ticks: dict[str, Tick] = {}
+        self._fills: list[PaperFill] = []
+        self._logger = get_logger(__name__)
+
+    @property
+    def positions(self) -> dict[str, PaperPosition]:
+        return dict(self._positions)
+
+    @property
+    def fills(self) -> list[PaperFill]:
+        return list(self._fills)
+
+    @property
+    def realized_pnl(self) -> float:
+        return self._realized_pnl
+
+    def update_market_tick(self, tick: Tick) -> None:
+        self._latest_ticks[tick.symbol] = tick
+
+    def current_equity(self) -> float:
+        unrealized = sum(
+            pos.unrealized_pnl(self._latest_ticks[sym])
+            for sym, pos in self._positions.items()
+            if sym in self._latest_ticks
+        )
+        return self._initial_capital + self._realized_pnl + unrealized
+
+    def _fill_price(self, tick: Tick, side: OrderSide) -> float:
+        slip = self._slippage_pips * infer_pip_size(tick.symbol)
+        return (tick.ask + slip) if side == OrderSide.BUY else (tick.bid - slip)
+
+    def _record_fill(self, fill: PaperFill) -> None:
+        self._fills.append(fill)
+        if self._fills_log_path is not None:
+            self._fills_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._fills_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(asdict(fill)) + "\n")
+
+    def _close_symbol(self, symbol: str, reason: str) -> float:
+        pos = self._positions.pop(symbol, None)
+        if pos is None:
+            return 0.0
+
+        tick = self._latest_ticks.get(symbol)
+        close_side = OrderSide.SELL if pos.side == OrderSide.BUY else OrderSide.BUY
+        close_price = self._fill_price(tick, close_side) if tick is not None else pos.entry_price
+        ts = tick.timestamp if tick is not None else datetime.now(UTC)
+        direction = 1.0 if pos.side == OrderSide.BUY else -1.0
+        pnl = direction * (close_price - pos.entry_price) * pos.size_units
+        self._realized_pnl += pnl
+
+        self._record_fill(
+            PaperFill(
+                order_id=f"paper-{uuid4().hex[:12]}",
+                symbol=symbol,
+                action="CLOSE",
+                side=close_side.value,
+                size_units=pos.size_units,
+                fill_price=close_price,
+                timestamp_utc=ts.isoformat(),
+                realized_pnl=pnl,
+                reason=reason,
+            )
+        )
+        self._logger.info(
+            "paper_position_closed",
+            symbol=symbol,
+            side=pos.side.value,
+            close_price=close_price,
+            realized_pnl=pnl,
+            reason=reason,
+        )
+        return pnl
+
+    async def submit_signal(self, signal: Signal, size_lots: float) -> str:
+        if size_lots <= 0.0:
+            raise ValueError("Order size must be positive.")
+        tick = self._latest_ticks.get(signal.symbol)
+        if tick is None:
+            raise RuntimeError(f"No market tick available for {signal.symbol}.")
+
+        existing = self._positions.get(signal.symbol)
+        if existing is not None:
+            if existing.side == signal.side:
+                return f"paper-noop-{signal.symbol}"
+            self._close_symbol(signal.symbol, reason="signal_flip")
+
+        price = self._fill_price(tick, signal.side)
+        order_id = f"paper-{uuid4().hex[:12]}"
+        self._positions[signal.symbol] = PaperPosition(
+            symbol=signal.symbol,
+            side=signal.side,
+            size_units=size_lots,
+            entry_price=price,
+            entry_time=tick.timestamp,
+        )
+        self._record_fill(
+            PaperFill(
+                order_id=order_id,
+                symbol=signal.symbol,
+                action="OPEN",
+                side=signal.side.value,
+                size_units=size_lots,
+                fill_price=price,
+                timestamp_utc=tick.timestamp.isoformat(),
+                realized_pnl=0.0,
+                reason=signal.strategy_name,
+            )
+        )
+        self._logger.info(
+            "paper_order_filled",
+            order_id=order_id,
+            symbol=signal.symbol,
+            side=signal.side.value,
+            size_units=size_lots,
+            fill_price=price,
+        )
+        return order_id
+
+    async def close_all_positions(self, reason: str) -> None:
+        for symbol in list(self._positions.keys()):
+            self._close_symbol(symbol, reason=reason)
