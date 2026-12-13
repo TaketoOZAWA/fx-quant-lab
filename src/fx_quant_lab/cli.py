@@ -248,7 +248,11 @@ async def _cmd_trade(
         validation_config=settings.market_data.validation,
     )
     strategy = _create_strategy(strategy_name)
-    risk_manager = RiskManager(settings.execution.initial_capital, settings.risk)
+    risk_manager = RiskManager(
+        settings.execution.initial_capital,
+        settings.risk,
+        state_path=settings.execution.risk_state_path,
+    )
     sizer = PositionSizer(settings.risk)
     notifier = _build_notifier(env)
 
@@ -264,6 +268,7 @@ async def _cmd_trade(
             initial_capital=settings.execution.initial_capital,
             slippage_pips=settings.execution.slippage_pips,
             fills_log_path=settings.execution.paper_fills_path,
+            state_path=settings.execution.paper_state_path,
         )
 
     runner = TradingRunner(
@@ -277,6 +282,8 @@ async def _cmd_trade(
         risk_config=settings.risk,
         notifier=notifier,
     )
+    if settings.execution.warmup_bars > 0:
+        await runner.preload_bars(lookback_bars=settings.execution.warmup_bars)
     await runner.run(duration_sec=duration_sec)
 
 
