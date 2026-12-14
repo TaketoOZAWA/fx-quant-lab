@@ -104,6 +104,40 @@ def resample_ticks_to_bars(ticks_df: pl.DataFrame, timeframe: str) -> pl.DataFra
     return bars
 
 
+def resample_bars(bars_df: pl.DataFrame, target_timeframe: str) -> pl.DataFrame:
+    """Roll up lower-timeframe OHLC bars (e.g. 1m) into a higher timeframe (e.g. 5m, 1h)."""
+    every = TIMEFRAME_TO_POLARS_EVERY.get(target_timeframe)
+    if every is None:
+        supported = ", ".join(sorted(TIMEFRAME_TO_POLARS_EVERY))
+        raise ValueError(f"Unsupported timeframe '{target_timeframe}'. Supported: {supported}")
+
+    if bars_df.is_empty():
+        return pl.DataFrame(schema=BAR_SCHEMA)
+
+    return (
+        bars_df.sort(["symbol", "timestamp"])
+        .group_by_dynamic(
+            index_column="timestamp",
+            every=every,
+            group_by="symbol",
+            closed="left",
+            label="left",
+        )
+        .agg(
+            pl.col("open").first().alias("open"),
+            pl.col("high").max().alias("high"),
+            pl.col("low").min().alias("low"),
+            pl.col("close").last().alias("close"),
+            pl.col("tick_volume").sum().cast(pl.Int64).alias("tick_volume"),
+            pl.col("spread_mean").mean().alias("spread_mean"),
+            pl.col("spread_max").max().alias("spread_max"),
+        )
+        .with_columns(pl.lit(target_timeframe).alias("timeframe"))
+        .select(list(BAR_SCHEMA.keys()))
+        .sort(["symbol", "timestamp"])
+    )
+
+
 def dataframe_to_bars(bars_df: pl.DataFrame) -> list[OHLCBar]:
     """Convert a Polars bar DataFrame into validated OHLCBar models."""
     return [

@@ -82,7 +82,10 @@ uv run --no-sync pytest
 GMO コイン Public REST API から過去バーを取得してローカル Parquet へ保存する（タイムスタンプは **UTC** で指定）。
 
 ```powershell
-# 例: USD_JPY の 1分足を過去データ補完
+# 例: USD_JPY の 1分足を直近 1 年分まとめて補完（途中中断しても既存日をスキップして再開可能）
+uv run --no-sync fx-quant-lab backfill --symbol USD_JPY --timeframe 1m --days 365
+
+# 期間指定で補完する場合（UTC 指定）
 uv run --no-sync fx-quant-lab backfill --symbol USD_JPY --timeframe 1m --start 2025-01-15T00:00:00Z --end 2025-01-16T23:59:59Z
 
 # （任意）手元の CSV からインポートする場合
