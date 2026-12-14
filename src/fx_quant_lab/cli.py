@@ -40,6 +40,7 @@ from fx_quant_lab.research import (
     VolatilityBreakoutStrategy,
     WalkForwardAnalyzer,
     infer_pip_size,
+    optimize_lgbm_strategy,
     train_test_split_bars,
 )
 from fx_quant_lab.storage.parquet_store import ParquetMarketDataStore
@@ -310,6 +311,61 @@ def _cmd_train_ml(
     print(oos_res.metrics.format_report(f"OOS Backtest ({symbol} {timeframe} | {strategy.name})"))
 
 
+def _cmd_optimize_ml(
+    settings: Settings,
+    *,
+    symbol: str,
+    timeframe: str,
+    start_raw: str,
+    end_raw: str,
+    n_trials: int,
+    min_trades: int,
+    train_ratio: float,
+    output_model: Path,
+) -> None:
+    store = _build_store(settings)
+    start_utc = _parse_utc_datetime(start_raw)
+    end_utc = _parse_utc_datetime(end_raw)
+    bars = store.read_bars(symbol=symbol, timeframe=timeframe, start_utc=start_utc, end_utc=end_utc)
+    if timeframe != "1m":
+        bars_1m = store.read_bars(
+            symbol=symbol, timeframe="1m", start_utc=start_utc, end_utc=end_utc
+        )
+        if not bars_1m.is_empty():
+            rolled = resample_bars(bars_1m, timeframe)
+            if rolled.height > bars.height:
+                bars = rolled
+
+    if bars.is_empty():
+        print(f"No bars found for symbol={symbol}, timeframe={timeframe} in requested range.")
+        return
+
+    bt_cfg = BacktestConfig(pip_size=infer_pip_size(symbol))
+    res = optimize_lgbm_strategy(
+        bars,
+        backtest_config=bt_cfg,
+        train_ratio=train_ratio,
+        n_trials=n_trials,
+        min_trades=min_trades,
+    )
+    res.best_strategy.save(output_model)
+    cfg = res.best_config
+    print(
+        f"=== Optuna LightGBM Optimization ({symbol} {timeframe}, "
+        f"{res.trials_completed} trials) ===\n"
+        f"Best Inner Val Sharpe : {res.best_inner_val_score:.3f}\n"
+        f"Best Horizon (bars)   : {cfg.horizon_bars}\n"
+        f"Best Thresholds       : buy>={cfg.buy_threshold:.2f}, sell<={cfg.sell_threshold:.2f}\n"
+        f"Best Params           : leaves={cfg.num_leaves}, min_child={cfg.min_child_samples}, "
+        f"lr={cfg.learning_rate:.4f}, n_est={cfg.n_estimators}\n"
+        f"Final Train/Val AUC   : {res.final_train_report.train_auc:.4f} / "
+        f"{res.final_train_report.val_auc:.4f}\n"
+        f"Saved Model           : {output_model}"
+    )
+    print()
+    print(res.oos_metrics.format_report(f"Untouched OOS Backtest ({symbol} {timeframe})"))
+
+
 def _build_notifier(env: EnvSecrets) -> BaseNotifier:
     channels: list[BaseNotifier] = [LogOnlyNotifier()]
     if env.discord_webhook_url.get_secret_value().strip():
@@ -466,6 +522,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Destination path for saved LightGBM model artifact",
     )
 
+    p_opt = sub.add_parser(
+        "optimize-ml",
+        help="Optimize LightGBM hyperparameters & thresholds with Optuna (leak-free IS/OOS)",
+    )
+    p_opt.add_argument("--symbol", required=True, help="Symbol (e.g. USD_JPY)")
+    p_opt.add_argument("--timeframe", default="1h", help="Timeframe (auto-rolled up from 1m)")
+    p_opt.add_argument("--start", default="2000-01-01T00:00:00Z", help="Start UTC ISO timestamp")
+    p_opt.add_argument("--end", default="2100-01-01T00:00:00Z", help="End UTC ISO timestamp")
+    p_opt.add_argument("--trials", type=int, default=20, help="Number of Optuna trials")
+    p_opt.add_argument("--min-trades", type=int, default=10, help="Min trades on inner val")
+    p_opt.add_argument("--train-ratio", type=float, default=0.7)
+    p_opt.add_argument(
+        "--output-model",
+        type=Path,
+        default=Path("logs/lgbm_opt_model.joblib"),
+        help="Destination path for optimized LightGBM model artifact",
+    )
+
     return parser
 
 
@@ -549,6 +623,18 @@ def main(argv: list[str] | None = None) -> None:
             horizon_bars=args.horizon,
             buy_threshold=args.buy_threshold,
             sell_threshold=args.sell_threshold,
+            train_ratio=args.train_ratio,
+            output_model=args.output_model,
+        )
+    elif args.command == "optimize-ml":
+        _cmd_optimize_ml(
+            settings,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+            start_raw=args.start,
+            end_raw=args.end,
+            n_trials=args.trials,
+            min_trades=args.min_trades,
             train_ratio=args.train_ratio,
             output_model=args.output_model,
         )
