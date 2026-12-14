@@ -8,6 +8,7 @@ from fx_quant_lab.research.backtest import (
     verify_no_lookahead,
 )
 from fx_quant_lab.research.metrics import PerformanceMetrics, TradeRecord
+from fx_quant_lab.research.ml_optimizer import MLOptimizeResult, optimize_lgbm_strategy
 from fx_quant_lab.research.ml_strategy import (
     ML_FEATURE_COLUMNS,
     LightGBMStrategy,
@@ -37,6 +38,7 @@ __all__ = [
     "BacktestResult",
     "BaseStrategy",
     "LightGBMStrategy",
+    "MLOptimizeResult",
     "MLStrategyConfig",
     "MLTrainReport",
     "MLWalkForwardResult",
@@ -50,6 +52,7 @@ __all__ = [
     "WalkForwardResult",
     "build_ml_features",
     "infer_pip_size",
+    "optimize_lgbm_strategy",
     "run_ml_walk_forward",
     "train_test_split_bars",
     "verify_no_lookahead",

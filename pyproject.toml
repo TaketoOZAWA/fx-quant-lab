@@ -77,7 +77,7 @@ mypy_path = "src"
 packages = ["fx_quant_lab"]
 
 [[tool.mypy.overrides]]
-module = ["lightgbm.*", "sklearn.*", "joblib.*"]
+module = ["lightgbm.*", "sklearn.*", "joblib.*", "optuna.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
