@@ -352,12 +352,14 @@ def _cmd_optimize_ml(
     )
     res.best_strategy.save(output_model)
     cfg = res.best_config
+    sess_str = ",".join(cfg.allowed_sessions) if cfg.allowed_sessions else "ALL"
     print(
         f"=== Optuna LightGBM Optimization ({symbol} {timeframe}, "
         f"{res.trials_completed} trials) ===\n"
         f"Best Inner Val Sharpe : {res.best_inner_val_score:.3f}\n"
         f"Best Horizon (bars)   : {cfg.horizon_bars}\n"
         f"Best Thresholds       : buy>={cfg.buy_threshold:.2f}, sell<={cfg.sell_threshold:.2f}\n"
+        f"Regime Filters        : min_atr_pct={cfg.min_atr_pct:.5f}, sessions={sess_str}\n"
         f"Best Params           : leaves={cfg.num_leaves}, min_child={cfg.min_child_samples}, "
         f"lr={cfg.learning_rate:.4f}, n_est={cfg.n_estimators}\n"
         f"Final Train/Val AUC   : {res.final_train_report.train_auc:.4f} / "
