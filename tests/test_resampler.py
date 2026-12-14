@@ -9,6 +9,7 @@ import pytest
 from fx_quant_lab.models.market import Tick
 from fx_quant_lab.storage.resampler import (
     dataframe_to_bars,
+    resample_bars,
     resample_ticks_to_bars,
     ticks_to_dataframe,
 )
@@ -66,3 +67,24 @@ def test_resample_rejects_unsupported_timeframe() -> None:
     df = ticks_to_dataframe([])
     with pytest.raises(ValueError, match="Unsupported timeframe"):
         resample_ticks_to_bars(df, "7m")
+
+
+def test_resample_bars_rolls_up_1m_to_5m() -> None:
+    ticks = [
+        Tick(
+            symbol="USD_JPY",
+            timestamp=datetime(2026, 5, 11, 10, i, 10, tzinfo=UTC),
+            bid=150.00 + i * 0.01,
+            ask=150.01 + i * 0.01,
+        )
+        for i in range(5)
+    ]
+    bars_1m = resample_ticks_to_bars(ticks_to_dataframe(ticks), "1m")
+    assert bars_1m.height == 5
+
+    bars_5m = resample_bars(bars_1m, "5m")
+    assert bars_5m.height == 1
+    assert bars_5m["timeframe"][0] == "5m"
+    assert bars_5m["open"][0] == pytest.approx(150.005)
+    assert bars_5m["close"][0] == pytest.approx(150.045)
+    assert bars_5m["tick_volume"][0] == 5
