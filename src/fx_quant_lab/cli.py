@@ -33,13 +33,17 @@ from fx_quant_lab.research import (
     BacktestConfig,
     BacktestEngine,
     BaseStrategy,
+    LightGBMStrategy,
     MeanReversionZScoreStrategy,
+    MLStrategyConfig,
     MovingAverageCrossStrategy,
     VolatilityBreakoutStrategy,
     WalkForwardAnalyzer,
     infer_pip_size,
+    train_test_split_bars,
 )
 from fx_quant_lab.storage.parquet_store import ParquetMarketDataStore
+from fx_quant_lab.storage.resampler import resample_bars
 
 
 def _parse_utc_datetime(raw: str) -> datetime:
@@ -163,14 +167,20 @@ def _cmd_inspect(settings: Settings, *, symbol: str, timeframe: str) -> None:
     )
 
 
-def _create_strategy(name: str) -> BaseStrategy:
+def _create_strategy(name: str, *, model_path: Path | None = None) -> BaseStrategy:
     if name == "ma_cross":
         return MovingAverageCrossStrategy()
     if name == "mean_reversion":
         return MeanReversionZScoreStrategy()
     if name == "vol_breakout":
         return VolatilityBreakoutStrategy()
-    raise ValueError(f"Unknown strategy '{name}'. Choose: ma_cross, mean_reversion, vol_breakout")
+    if name == "lgbm":
+        if model_path is None:
+            raise ValueError("--model-path is required when --strategy lgbm.")
+        return LightGBMStrategy.load(model_path)
+    raise ValueError(
+        f"Unknown strategy '{name}'. Choose: ma_cross, mean_reversion, vol_breakout, lgbm"
+    )
 
 
 def _cmd_backtest(
@@ -242,6 +252,64 @@ def _cmd_walk_forward(
     print(wfa.oos_metrics.format_report(f"WFA OOS ({len(wfa.folds)} folds) | {symbol} {timeframe}"))
 
 
+def _cmd_train_ml(
+    settings: Settings,
+    *,
+    symbol: str,
+    timeframe: str,
+    start_raw: str,
+    end_raw: str,
+    horizon_bars: int,
+    buy_threshold: float,
+    sell_threshold: float,
+    train_ratio: float,
+    output_model: Path,
+) -> None:
+    store = _build_store(settings)
+    start_utc = _parse_utc_datetime(start_raw)
+    end_utc = _parse_utc_datetime(end_raw)
+    bars = store.read_bars(symbol=symbol, timeframe=timeframe, start_utc=start_utc, end_utc=end_utc)
+    if timeframe != "1m":
+        bars_1m = store.read_bars(
+            symbol=symbol, timeframe="1m", start_utc=start_utc, end_utc=end_utc
+        )
+        if not bars_1m.is_empty():
+            rolled = resample_bars(bars_1m, timeframe)
+            if rolled.height > bars.height:
+                bars = rolled
+
+    if bars.is_empty():
+        print(f"No bars found for symbol={symbol}, timeframe={timeframe} in requested range.")
+        return
+
+    train_df, test_df = train_test_split_bars(bars, train_ratio=train_ratio)
+    ml_cfg = MLStrategyConfig(
+        horizon_bars=horizon_bars,
+        buy_threshold=buy_threshold,
+        sell_threshold=sell_threshold,
+    )
+    strategy = LightGBMStrategy(ml_cfg)
+    report = strategy.fit(train_df)
+    strategy.save(output_model)
+
+    print(
+        f"=== LightGBM Training Summary ({symbol} {timeframe}) ===\n"
+        f"Train Samples : {report.samples_used:,}\n"
+        f"Positive Ratio: {report.positive_ratio:.2%}\n"
+        f"Train AUC     : {report.train_auc:.4f}\n"
+        f"Val AUC       : {report.val_auc:.4f}\n"
+        f"Saved Model   : {output_model}"
+    )
+    print("Top Features:")
+    for feat, imp in report.top_features:
+        print(f"  - {feat:<18s}: {imp:.2%}")
+
+    bt_cfg = BacktestConfig(pip_size=infer_pip_size(symbol))
+    oos_res = BacktestEngine(bt_cfg).run(strategy, test_df)
+    print()
+    print(oos_res.metrics.format_report(f"OOS Backtest ({symbol} {timeframe} | {strategy.name})"))
+
+
 def _build_notifier(env: EnvSecrets) -> BaseNotifier:
     channels: list[BaseNotifier] = [LogOnlyNotifier()]
     if env.discord_webhook_url.get_secret_value().strip():
@@ -257,6 +325,7 @@ async def _cmd_trade(
     *,
     mode: str,
     strategy_name: str,
+    model_path: Path | None,
     timeframe: str,
     duration_sec: float | None,
     confirm_live: bool,
@@ -265,7 +334,7 @@ async def _cmd_trade(
         ws_config=settings.market_data.websocket,
         validation_config=settings.market_data.validation,
     )
-    strategy = _create_strategy(strategy_name)
+    strategy = _create_strategy(strategy_name, model_path=model_path)
     risk_manager = RiskManager(
         settings.execution.initial_capital,
         settings.risk,
@@ -370,14 +439,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_trade.add_argument(
         "--strategy",
         default="ma_cross",
-        choices=["ma_cross", "mean_reversion", "vol_breakout"],
+        choices=["ma_cross", "mean_reversion", "vol_breakout", "lgbm"],
     )
+    p_trade.add_argument("--model-path", type=Path, default=None, help="Path to saved LGBM model")
     p_trade.add_argument("--timeframe", default="1m", help="Bar timeframe for strategy evaluation")
     p_trade.add_argument("--duration-sec", type=float, default=None, help="Optional run duration")
     p_trade.add_argument(
         "--confirm-live",
         action="store_true",
         help="Explicit safety unlock required when --mode live",
+    )
+
+    p_ml = sub.add_parser("train-ml", help="Train LightGBM strategy and evaluate on OOS bars")
+    p_ml.add_argument("--symbol", required=True, help="Symbol (e.g. USD_JPY)")
+    p_ml.add_argument("--timeframe", default="15m", help="Timeframe (auto-rolled up from 1m)")
+    p_ml.add_argument("--start", default="2000-01-01T00:00:00Z", help="Start UTC ISO timestamp")
+    p_ml.add_argument("--end", default="2100-01-01T00:00:00Z", help="End UTC ISO timestamp")
+    p_ml.add_argument("--horizon", type=int, default=15, help="Forward prediction horizon (bars)")
+    p_ml.add_argument("--buy-threshold", type=float, default=0.55)
+    p_ml.add_argument("--sell-threshold", type=float, default=0.45)
+    p_ml.add_argument("--train-ratio", type=float, default=0.7)
+    p_ml.add_argument(
+        "--output-model",
+        type=Path,
+        default=Path("logs/lgbm_model.joblib"),
+        help="Destination path for saved LightGBM model artifact",
     )
 
     return parser
@@ -447,11 +533,25 @@ def main(argv: list[str] | None = None) -> None:
                     env,
                     mode=args.mode,
                     strategy_name=args.strategy,
+                    model_path=args.model_path,
                     timeframe=args.timeframe,
                     duration_sec=args.duration_sec,
                     confirm_live=args.confirm_live,
                 )
             )
+    elif args.command == "train-ml":
+        _cmd_train_ml(
+            settings,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+            start_raw=args.start,
+            end_raw=args.end,
+            horizon_bars=args.horizon,
+            buy_threshold=args.buy_threshold,
+            sell_threshold=args.sell_threshold,
+            train_ratio=args.train_ratio,
+            output_model=args.output_model,
+        )
 
 
 if __name__ == "__main__":

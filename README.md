@@ -123,6 +123,9 @@ uv run --no-sync fx-quant-lab backtest --symbol USD_JPY --timeframe 1m --strateg
 
 # 2. ウォークフォワード検証（インサンプル最適化 → アウトオブサンプル連結評価）
 uv run --no-sync fx-quant-lab walk-forward --symbol USD_JPY --timeframe 1m --train-bars 500 --test-bars 200
+
+# 3. LightGBM 学習型戦略の学習と OOS バックテスト（要: uv sync --dev --extra research）
+uv run --no-sync fx-quant-lab train-ml --symbol USD_JPY --timeframe 15m --start 2025-12-14T00:00:00Z --end 2026-12-14T23:59:59Z --output-model logs/lgbm_usd_jpy_15m.joblib
 ```
 
 ---
@@ -134,6 +137,9 @@ uv run --no-sync fx-quant-lab walk-forward --symbol USD_JPY --timeframe 1m --tra
 ```powershell
 # ペーパートレード開始（Ctrl+C で安全停止）
 uv run --no-sync fx-quant-lab trade --mode paper --strategy mean_reversion --timeframe 1m
+
+# 学習済み LightGBM モデルでペーパートレードする場合
+uv run --no-sync fx-quant-lab trade --mode paper --strategy lgbm --model-path logs/lgbm_usd_jpy_15m.joblib --timeframe 15m
 ```
 
 #### 稼働中に確認する出力ファイル（すべて `logs/` 配下、Git 管理外）
