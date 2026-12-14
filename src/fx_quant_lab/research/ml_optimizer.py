@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -32,6 +32,7 @@ class MLOptimizeResult:
     """Output of a leak-free Optuna optimization + Out-of-Sample evaluation run."""
 
     best_config: MLStrategyConfig
+    best_backtest_config: BacktestConfig
     best_inner_val_score: float
     trials_completed: int
     final_train_report: MLTrainReport
@@ -62,7 +63,6 @@ def optimize_lgbm_strategy(
     is_df, oos_df = train_test_split_bars(bars, train_ratio=train_ratio)
     inner_train_df, inner_val_df = train_test_split_bars(is_df, train_ratio=1.0 - inner_val_ratio)
 
-    bt_engine = BacktestEngine(bt_cfg)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     # Pre-compute causal ATR quantiles strictly from inner_train (zero leakage)
@@ -79,6 +79,8 @@ def optimize_lgbm_strategy(
         buy_th = trial.suggest_float("buy_threshold", 0.53, 0.68, step=0.01)
         atr_q = float(trial.suggest_categorical("min_atr_quantile", [0.0, 0.25, 0.35, 0.50]))
         sess_key = str(trial.suggest_categorical("session_profile", list(_SESSION_PROFILES.keys())))
+        sl_mult = trial.suggest_categorical("stop_loss_atr_mult", [None, 1.5, 2.0, 2.5, 3.0])
+        tp_mult = trial.suggest_categorical("take_profit_atr_mult", [None, 2.0, 3.0, 4.0, 5.0])
         cfg = MLStrategyConfig(
             horizon_bars=int(horizon),
             buy_threshold=float(buy_th),
@@ -90,6 +92,7 @@ def optimize_lgbm_strategy(
             subsample=trial.suggest_float("subsample", 0.6, 0.95, step=0.05),
             colsample_bytree=trial.suggest_float("colsample_bytree", 0.6, 0.95, step=0.05),
             random_state=seed,
+            class_weight="balanced",
             min_atr_pct=atr_quantiles[atr_q],
             allowed_sessions=_SESSION_PROFILES[sess_key],
         )
@@ -105,7 +108,12 @@ def optimize_lgbm_strategy(
         except ValueError:
             return -10.0
 
-        val_res = bt_engine.run(strat, inner_val_df)
+        trial_bt = replace(
+            bt_cfg,
+            stop_loss_atr_mult=float(sl_mult) if sl_mult is not None else None,
+            take_profit_atr_mult=float(tp_mult) if tp_mult is not None else None,
+        )
+        val_res = BacktestEngine(trial_bt).run(strat, inner_val_df)
         metrics = val_res.metrics
         if metrics.total_trades < min_trades:
             # Penalize degenerate zero-trade or ultra-sparse configs
@@ -120,6 +128,8 @@ def optimize_lgbm_strategy(
     buy_th = float(bp["buy_threshold"])
     best_atr_q = float(bp["min_atr_quantile"])
     best_sess_key = str(bp["session_profile"])
+    best_sl = bp["stop_loss_atr_mult"]
+    best_tp = bp["take_profit_atr_mult"]
     best_cfg = MLStrategyConfig(
         horizon_bars=int(bp["horizon_bars"]),
         buy_threshold=buy_th,
@@ -131,18 +141,25 @@ def optimize_lgbm_strategy(
         subsample=float(bp["subsample"]),
         colsample_bytree=float(bp["colsample_bytree"]),
         random_state=seed,
+        class_weight="balanced",
         min_atr_pct=atr_quantiles[best_atr_q],
         allowed_sessions=_SESSION_PROFILES[best_sess_key],
+    )
+    best_bt_cfg = replace(
+        bt_cfg,
+        stop_loss_atr_mult=float(best_sl) if best_sl is not None else None,
+        take_profit_atr_mult=float(best_tp) if best_tp is not None else None,
     )
 
     # Fit final model on purged IS window and evaluate once on untouched OOS
     purged_is = is_df.slice(0, max(0, is_df.height - best_cfg.horizon_bars))
     final_strategy = LightGBMStrategy(best_cfg)
     train_report = final_strategy.fit(purged_is)
-    oos_res = bt_engine.run(final_strategy, oos_df)
+    oos_res = BacktestEngine(best_bt_cfg).run(final_strategy, oos_df)
 
     return MLOptimizeResult(
         best_config=best_cfg,
+        best_backtest_config=best_bt_cfg,
         best_inner_val_score=float(study.best_value),
         trials_completed=len(study.trials),
         final_train_report=train_report,

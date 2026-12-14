@@ -97,3 +97,37 @@ async def test_paper_executor_persists_and_restores_state_across_restart(tmp_pat
     exe3 = PaperExecutor(initial_capital=1_000_000.0, slippage_pips=0.0, state_path=state_path)
     assert exe3.positions == {}
     assert exe3.realized_pnl == pytest.approx(5_000.0)
+
+
+@pytest.mark.asyncio
+async def test_paper_executor_triggers_stop_loss_barrier(tmp_path: Path) -> None:
+    state_path = tmp_path / "sl_state.json"
+    exe = PaperExecutor(initial_capital=1_000_000.0, slippage_pips=0.0, state_path=state_path)
+    t1 = Tick(
+        symbol="USD_JPY",
+        timestamp=datetime(2026, 5, 11, 10, 0, tzinfo=UTC),
+        bid=150.00,
+        ask=150.00,
+    )
+    exe.update_market_tick(t1)
+    await exe.submit_signal(
+        Signal(symbol="USD_JPY", timestamp=t1.timestamp, side=OrderSide.BUY, strategy_name="lgbm"),
+        size_lots=10_000.0,
+    )
+    exe.set_position_barriers("USD_JPY", stop_loss_price=149.50, take_profit_price=151.00)
+
+    # Restore from disk and verify SL triggers on adverse tick
+    exe_restored = PaperExecutor(
+        initial_capital=1_000_000.0, slippage_pips=0.0, state_path=state_path
+    )
+    t2 = Tick(
+        symbol="USD_JPY",
+        timestamp=datetime(2026, 5, 11, 10, 5, tzinfo=UTC),
+        bid=149.40,
+        ask=149.41,
+    )
+    exe_restored.update_market_tick(t2)
+    hit = await exe_restored.check_barriers_for_tick(t2)
+    assert hit == "stop_loss"
+    assert exe_restored.positions == {}
+    assert exe_restored.realized_pnl == pytest.approx(-6_000.0)

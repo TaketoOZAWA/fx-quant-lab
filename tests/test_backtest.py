@@ -115,3 +115,35 @@ def test_one_year_1m_bars_performance_nfr_05() -> None:
     assert res.equity_curve.height == n
     assert res.metrics.total_trades > 0
     assert elapsed < 10.0, f"Backtest took {elapsed:.2f}s (exceeds NFR-05 budget)"
+
+
+def test_atr_stop_loss_and_take_profit_barriers() -> None:
+    timestamps = [datetime(2026, 5, 11, i, 0, tzinfo=UTC) for i in range(6)]
+    # Bar 0..1 establish ATR ~= 1.0 (high-low = 1.0)
+    # Signal LONG at bar 1 close -> entered at bar 2 open = 150.0
+    # SL = 1.5 * ATR = 148.5, TP = 2.0 * ATR = 152.0
+    # Bar 3 drops to low=148.0 -> must trigger SL at 148.5!
+    bars = pl.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": [150.0, 150.0, 150.0, 150.0, 149.0, 149.0],
+            "high": [150.5, 150.5, 150.5, 150.2, 149.5, 149.5],
+            "low": [149.5, 149.5, 149.5, 148.0, 148.5, 148.5],
+            "close": [150.0, 150.0, 150.0, 148.2, 149.0, 149.0],
+            "spread_mean": [0.0] * 6,
+        }
+    )
+    cfg = BacktestConfig(
+        pip_size=0.01,
+        default_spread_pips=0.0,
+        slippage_pips=0.0,
+        stop_loss_atr_mult=1.5,
+        take_profit_atr_mult=2.0,
+        atr_window=2,
+    )
+    res = BacktestEngine(cfg).run(StaticSignalStrategy([0, 1, 1, 1, 1, 1]), bars)
+    assert len(res.trades) == 1
+    assert res.trades[0].exit_price == pytest.approx(148.5)
+    assert res.trades[0].net_pnl == pytest.approx(-15_000.0)
+    # Cooldown prevents immediate re-entry on the same signal direction
+    assert res.equity_curve["position"][-1] == 0

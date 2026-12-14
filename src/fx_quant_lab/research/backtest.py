@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from fx_quant_lab.research.features import add_atr
 from fx_quant_lab.research.metrics import (
     PerformanceMetrics,
     TradeRecord,
@@ -30,6 +31,9 @@ class BacktestConfig:
     slippage_pips: float = 0.1
     swap_long_per_day: float = 0.0
     swap_short_per_day: float = 0.0
+    stop_loss_atr_mult: float | None = None
+    take_profit_atr_mult: float | None = None
+    atr_window: int = 14
 
 
 @dataclass(slots=True)
@@ -150,6 +154,12 @@ class BacktestEngine:
         raw_signals = sig_df["signal"].fill_null(0).cast(pl.Int8).to_numpy()
         signals = np.clip(raw_signals, -1, 1).astype(np.int8)
 
+        if (
+            self._config.stop_loss_atr_mult is not None
+            or self._config.take_profit_atr_mult is not None
+        ):
+            return self._run_with_atr_barriers(strategy.name, ordered, signals)
+
         # Structural look-ahead prevention (NFR-04):
         # Signal computed at bar t close is executed at bar t+1 open.
         positions = np.zeros_like(signals)
@@ -217,6 +227,143 @@ class BacktestEngine:
             total_swap=float(np.sum(bar_swaps)),
         )
         return BacktestResult(strategy.name, metrics, equity_curve, trades)
+
+    def _run_with_atr_barriers(
+        self,
+        strategy_name: str,
+        ordered: pl.DataFrame,
+        signals: np.ndarray[Any, np.dtype[np.int8]],
+    ) -> BacktestResult:
+        """Causal bar loop supporting ATR stop-loss & take-profit barriers (SL wins ties)."""
+        cfg = self._config
+        atrs = (
+            add_atr(ordered, window=cfg.atr_window)[f"atr_{cfg.atr_window}"]
+            .fill_null(0.0)
+            .to_numpy()
+            .astype(np.float64)
+        )
+        opens = ordered["open"].to_numpy().astype(np.float64)
+        highs = ordered["high"].to_numpy().astype(np.float64)
+        lows = ordered["low"].to_numpy().astype(np.float64)
+        closes = ordered["close"].to_numpy().astype(np.float64)
+        timestamps: list[datetime] = ordered["timestamp"].to_list()
+
+        def_sp = cfg.default_spread_pips * cfg.pip_size
+        if "spread_mean" in ordered.columns:
+            obs = ordered["spread_mean"].fill_null(0.0).to_numpy().astype(np.float64)
+            spreads = np.where(obs > 0.0, obs, def_sp)
+        else:
+            spreads = np.full(opens.size, def_sp, dtype=np.float64)
+        one_way = (0.5 * spreads + cfg.slippage_pips * cfg.pip_size) * cfg.position_size
+        day_ord = ordered["timestamp"].dt.date().cast(pl.Int32).to_numpy()
+
+        n = opens.size
+        equity = np.empty(n, dtype=np.float64)
+        pos_series = np.zeros(n, dtype=np.int8)
+        realized = cfg.initial_capital
+        total_cost = 0.0
+        total_swap = 0.0
+        trades: list[TradeRecord] = []
+
+        pos = entry_idx = cooldown_side = 0
+        entry_px = entry_cost = trade_swap = 0.0
+        sl_px: float | None = None
+        tp_px: float | None = None
+
+        def _close_pos(idx: int, exit_px: float) -> None:
+            nonlocal realized, total_cost, pos, sl_px, tp_px
+            ex_cost = float(one_way[idx])
+            gross = pos * (exit_px - entry_px) * cfg.position_size
+            realized += gross - ex_cost
+            total_cost += ex_cost
+            trades.append(
+                TradeRecord(
+                    entry_time=timestamps[entry_idx],
+                    exit_time=timestamps[idx],
+                    side=pos,
+                    entry_price=entry_px,
+                    exit_price=exit_px,
+                    net_pnl=gross - (entry_cost + ex_cost) + trade_swap,
+                    cost=entry_cost + ex_cost,
+                    swap_pnl=trade_swap,
+                    holding_minutes=(timestamps[idx] - timestamps[entry_idx]).total_seconds()
+                    / 60.0,
+                )
+            )
+            pos = 0
+            sl_px = tp_px = None
+
+        for i in range(n):
+            target = int(signals[i - 1]) if i > 0 else 0
+            if cooldown_side != 0 and target != cooldown_side:
+                cooldown_side = 0
+
+            if pos != 0 and i > 0:
+                dd = int(day_ord[i] - day_ord[i - 1])
+                if dd > 0:
+                    sw = dd * (cfg.swap_long_per_day if pos > 0 else cfg.swap_short_per_day)
+                    realized += sw
+                    trade_swap += sw
+                    total_swap += sw
+
+            if pos != 0 and target != pos:
+                _close_pos(i, float(opens[i]))
+
+            if pos == 0 and target != 0 and target != cooldown_side:
+                pos = target
+                entry_px = float(opens[i])
+                entry_idx = i
+                entry_cost = float(one_way[i])
+                trade_swap = 0.0
+                realized -= entry_cost
+                total_cost += entry_cost
+                prev_atr = float(atrs[i - 1]) if i > 0 else 0.0
+                if prev_atr > 0.0:
+                    if cfg.stop_loss_atr_mult is not None:
+                        d = prev_atr * cfg.stop_loss_atr_mult
+                        sl_px = entry_px - d if pos > 0 else entry_px + d
+                    if cfg.take_profit_atr_mult is not None:
+                        d = prev_atr * cfg.take_profit_atr_mult
+                        tp_px = entry_px + d if pos > 0 else entry_px - d
+
+            if pos != 0:
+                hit_sl = (
+                    (sl_px is not None and float(lows[i]) <= sl_px)
+                    if pos > 0
+                    else (sl_px is not None and float(highs[i]) >= sl_px)
+                )
+                hit_tp = (
+                    (tp_px is not None and float(highs[i]) >= tp_px)
+                    if pos > 0
+                    else (tp_px is not None and float(lows[i]) <= tp_px)
+                )
+                if hit_sl or hit_tp:
+                    exit_px = sl_px if hit_sl else tp_px
+                    assert exit_px is not None
+                    cooldown_side = pos
+                    _close_pos(i, exit_px)
+
+            pos_series[i] = pos
+            unr = pos * (float(closes[i]) - entry_px) * cfg.position_size if pos != 0 else 0.0
+            equity[i] = realized + unr
+
+        peak = np.maximum.accumulate(np.maximum(equity, cfg.initial_capital))
+        eq_df = pl.DataFrame(
+            {
+                "timestamp": ordered["timestamp"],
+                "equity": equity,
+                "drawdown": (equity - peak) / peak,
+                "position": pos_series,
+            }
+        )
+        metrics = compute_performance_metrics(
+            eq_df,
+            trades,
+            initial_capital=cfg.initial_capital,
+            total_cost=total_cost,
+            total_swap=total_swap,
+        )
+        return BacktestResult(strategy_name, metrics, eq_df, trades)
 
 
 def verify_no_lookahead(
