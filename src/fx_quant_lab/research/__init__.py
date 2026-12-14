@@ -1,5 +1,11 @@
 """Research Layer: Feature engineering, strategies, backtesting, and WFA (FR-07..FR-10)."""
 
+from fx_quant_lab.research.analytics import (
+    PostTradeReport,
+    analyze_paper_fills,
+    analyze_trades,
+    classify_fx_session,
+)
 from fx_quant_lab.research.backtest import (
     BacktestConfig,
     BacktestEngine,
@@ -45,12 +51,16 @@ __all__ = [
     "MeanReversionZScoreStrategy",
     "MovingAverageCrossStrategy",
     "PerformanceMetrics",
+    "PostTradeReport",
     "TradeRecord",
     "VolatilityBreakoutStrategy",
     "WalkForwardAnalyzer",
     "WalkForwardFoldResult",
     "WalkForwardResult",
+    "analyze_paper_fills",
+    "analyze_trades",
     "build_ml_features",
+    "classify_fx_session",
     "infer_pip_size",
     "optimize_lgbm_strategy",
     "run_ml_walk_forward",
