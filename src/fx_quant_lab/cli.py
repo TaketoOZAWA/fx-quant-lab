@@ -39,6 +39,8 @@ from fx_quant_lab.research import (
     MovingAverageCrossStrategy,
     VolatilityBreakoutStrategy,
     WalkForwardAnalyzer,
+    analyze_paper_fills,
+    analyze_trades,
     infer_pip_size,
     optimize_lgbm_strategy,
     train_test_split_bars,
@@ -366,6 +368,60 @@ def _cmd_optimize_ml(
     print(res.oos_metrics.format_report(f"Untouched OOS Backtest ({symbol} {timeframe})"))
 
 
+def _cmd_analyze_trades(
+    settings: Settings,
+    *,
+    symbol: str | None,
+    timeframe: str,
+    strategy_name: str,
+    model_path: Path | None,
+    start_raw: str,
+    end_raw: str,
+    oos_only: bool,
+    train_ratio: float,
+    paper_fills_path: Path | None,
+    output_dir: Path | None,
+) -> None:
+    if paper_fills_path is not None:
+        summary_df = analyze_paper_fills(paper_fills_path)
+        if summary_df.is_empty():
+            print(f"No closed paper trades found in {paper_fills_path}.")
+            return
+        print(f"=== Paper Trading Post-Trade Summary ({paper_fills_path}) ===")
+        print(summary_df)
+        return
+
+    if symbol is None:
+        raise ValueError("Specify --symbol (or --paper-fills for paper fill log analysis).")
+
+    store = _build_store(settings)
+    start_utc = _parse_utc_datetime(start_raw)
+    end_utc = _parse_utc_datetime(end_raw)
+    bars = store.read_bars(symbol=symbol, timeframe=timeframe, start_utc=start_utc, end_utc=end_utc)
+    if timeframe != "1m":
+        bars_1m = store.read_bars(
+            symbol=symbol, timeframe="1m", start_utc=start_utc, end_utc=end_utc
+        )
+        if not bars_1m.is_empty():
+            rolled = resample_bars(bars_1m, timeframe)
+            if rolled.height > bars.height:
+                bars = rolled
+
+    if bars.is_empty():
+        print(f"No bars found for symbol={symbol}, timeframe={timeframe} in requested range.")
+        return
+
+    eval_bars = train_test_split_bars(bars, train_ratio=train_ratio)[1] if oos_only else bars
+    strategy = _create_strategy(strategy_name, model_path=model_path)
+    pip = infer_pip_size(symbol)
+    bt_res = BacktestEngine(BacktestConfig(pip_size=pip)).run(strategy, eval_bars)
+    report = analyze_trades(bt_res, eval_bars, pip_size=pip)
+    print(report.format_report(f"{symbol} {timeframe} | {strategy.name}"))
+    if output_dir is not None:
+        report.save_report(output_dir)
+        print(f"Saved post-trade analytics artifacts to: {output_dir}")
+
+
 def _build_notifier(env: EnvSecrets) -> BaseNotifier:
     channels: list[BaseNotifier] = [LogOnlyNotifier()]
     if env.discord_webhook_url.get_secret_value().strip():
@@ -540,6 +596,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Destination path for optimized LightGBM model artifact",
     )
 
+    p_an = sub.add_parser(
+        "analyze-trades",
+        help="Post-trade diagnostics: MFE/MAE, session & volatility breakdown, insights",
+    )
+    p_an.add_argument("--symbol", default=None, help="Symbol (e.g. USD_JPY)")
+    p_an.add_argument("--timeframe", default="1h", help="Timeframe (auto-rolled up from 1m)")
+    p_an.add_argument(
+        "--strategy",
+        default="ma_cross",
+        choices=["ma_cross", "mean_reversion", "vol_breakout", "lgbm"],
+    )
+    p_an.add_argument("--model-path", type=Path, default=None, help="Saved LightGBM model path")
+    p_an.add_argument("--start", default="2000-01-01T00:00:00Z", help="Start UTC ISO timestamp")
+    p_an.add_argument("--end", default="2100-01-01T00:00:00Z", help="End UTC ISO timestamp")
+    p_an.add_argument(
+        "--oos-only",
+        action="store_true",
+        help="Analyze only the chronological OOS slice (1 - train_ratio)",
+    )
+    p_an.add_argument("--train-ratio", type=float, default=0.7)
+    p_an.add_argument(
+        "--paper-fills",
+        type=Path,
+        default=None,
+        help="Analyze closed trades from a paper_fills.jsonl file instead of backtest",
+    )
+    p_an.add_argument("--output-dir", type=Path, default=None, help="Save enriched Parquet & JSON")
+
     return parser
 
 
@@ -637,6 +721,20 @@ def main(argv: list[str] | None = None) -> None:
             min_trades=args.min_trades,
             train_ratio=args.train_ratio,
             output_model=args.output_model,
+        )
+    elif args.command == "analyze-trades":
+        _cmd_analyze_trades(
+            settings,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+            strategy_name=args.strategy,
+            model_path=args.model_path,
+            start_raw=args.start,
+            end_raw=args.end,
+            oos_only=args.oos_only,
+            train_ratio=args.train_ratio,
+            paper_fills_path=args.paper_fills,
+            output_dir=args.output_dir,
         )
 
 
