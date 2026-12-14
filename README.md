@@ -129,6 +129,9 @@ uv run --no-sync fx-quant-lab train-ml --symbol USD_JPY --timeframe 15m --start 
 
 # 4. Optuna によるハイパーパラメータ・閾値の自動最適化（IS内部のみで探索 → 未知OOSで検証）
 uv run --no-sync fx-quant-lab optimize-ml --symbol USD_JPY --timeframe 1h --trials 25 --start 2025-12-14T00:00:00Z --end 2026-12-14T23:59:59Z --output-model logs/lgbm_opt_usd_jpy_1h.joblib
+
+# 5. トレード振り返り分析（MFE/MAE・セッション別・ボラティリティ別・改善提案）
+uv run --no-sync fx-quant-lab analyze-trades --symbol USD_JPY --timeframe 1h --strategy lgbm --model-path logs/lgbm_opt_usd_jpy_1h.joblib --oos-only --start 2025-12-14T00:00:00Z --end 2026-12-14T23:59:59Z --output-dir logs/post_trade
 ```
 
 ---
