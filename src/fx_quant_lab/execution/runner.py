@@ -128,6 +128,15 @@ class TradingRunner:
         """Process one incoming tick, returning order_id if an order was submitted."""
         if isinstance(self._executor, PaperExecutor):
             self._executor.update_market_tick(tick)
+            barrier_hit = await self._executor.check_barriers_for_tick(tick)
+            if barrier_hit is not None:
+                self._last_signal_dir[tick.symbol] = 0
+                eq_now = self._executor.current_equity()
+                await self._notifier.send(
+                    f"Barrier Triggered ({barrier_hit}): {tick.symbol}",
+                    f"Strategy={self._strategy.name}, Equity={eq_now:,.2f}",
+                    level="INFO",
+                )
 
         equity = self._current_equity()
         decision = self._risk_manager.evaluate(equity, now_utc=tick.timestamp)

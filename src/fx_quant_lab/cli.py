@@ -352,7 +352,10 @@ def _cmd_optimize_ml(
     )
     res.best_strategy.save(output_model)
     cfg = res.best_config
+    bt_best = res.best_backtest_config
     sess_str = ",".join(cfg.allowed_sessions) if cfg.allowed_sessions else "ALL"
+    sl_str = f"{bt_best.stop_loss_atr_mult:.1f}xATR" if bt_best.stop_loss_atr_mult else "None"
+    tp_str = f"{bt_best.take_profit_atr_mult:.1f}xATR" if bt_best.take_profit_atr_mult else "None"
     print(
         f"=== Optuna LightGBM Optimization ({symbol} {timeframe}, "
         f"{res.trials_completed} trials) ===\n"
@@ -360,6 +363,7 @@ def _cmd_optimize_ml(
         f"Best Horizon (bars)   : {cfg.horizon_bars}\n"
         f"Best Thresholds       : buy>={cfg.buy_threshold:.2f}, sell<={cfg.sell_threshold:.2f}\n"
         f"Regime Filters        : min_atr_pct={cfg.min_atr_pct:.5f}, sessions={sess_str}\n"
+        f"Risk Barriers (SL/TP) : SL={sl_str}, TP={tp_str}\n"
         f"Best Params           : leaves={cfg.num_leaves}, min_child={cfg.min_child_samples}, "
         f"lr={cfg.learning_rate:.4f}, n_est={cfg.n_estimators}\n"
         f"Final Train/Val AUC   : {res.final_train_report.train_auc:.4f} / "
@@ -381,6 +385,8 @@ def _cmd_analyze_trades(
     end_raw: str,
     oos_only: bool,
     train_ratio: float,
+    sl_atr: float | None,
+    tp_atr: float | None,
     paper_fills_path: Path | None,
     output_dir: Path | None,
 ) -> None:
@@ -416,7 +422,12 @@ def _cmd_analyze_trades(
     eval_bars = train_test_split_bars(bars, train_ratio=train_ratio)[1] if oos_only else bars
     strategy = _create_strategy(strategy_name, model_path=model_path)
     pip = infer_pip_size(symbol)
-    bt_res = BacktestEngine(BacktestConfig(pip_size=pip)).run(strategy, eval_bars)
+    bt_cfg = BacktestConfig(
+        pip_size=pip,
+        stop_loss_atr_mult=sl_atr,
+        take_profit_atr_mult=tp_atr,
+    )
+    bt_res = BacktestEngine(bt_cfg).run(strategy, eval_bars)
     report = analyze_trades(bt_res, eval_bars, pip_size=pip)
     print(report.format_report(f"{symbol} {timeframe} | {strategy.name}"))
     if output_dir is not None:
@@ -618,6 +629,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Analyze only the chronological OOS slice (1 - train_ratio)",
     )
     p_an.add_argument("--train-ratio", type=float, default=0.7)
+    p_an.add_argument("--sl-atr", type=float, default=None, help="ATR stop-loss multiplier")
+    p_an.add_argument("--tp-atr", type=float, default=None, help="ATR take-profit multiplier")
     p_an.add_argument(
         "--paper-fills",
         type=Path,
@@ -735,6 +748,8 @@ def main(argv: list[str] | None = None) -> None:
             end_raw=args.end,
             oos_only=args.oos_only,
             train_ratio=args.train_ratio,
+            sl_atr=args.sl_atr,
+            tp_atr=args.tp_atr,
             paper_fills_path=args.paper_fills,
             output_dir=args.output_dir,
         )

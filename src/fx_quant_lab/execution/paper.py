@@ -18,18 +18,35 @@ from fx_quant_lab.research.backtest import infer_pip_size
 
 @dataclass(slots=True)
 class PaperPosition:
-    """Open virtual FX position."""
+    """Open virtual FX position with optional stop-loss / take-profit barriers."""
 
     symbol: str
     side: OrderSide
     size_units: float
     entry_price: float
     entry_time: datetime
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
 
     def unrealized_pnl(self, tick: Tick) -> float:
         mark_price = tick.bid if self.side == OrderSide.BUY else tick.ask
         direction = 1.0 if self.side == OrderSide.BUY else -1.0
         return direction * (mark_price - self.entry_price) * self.size_units
+
+    def check_barrier(self, tick: Tick) -> str | None:
+        """Return 'stop_loss' or 'take_profit' if the latest tick breaches a barrier."""
+        mark = tick.bid if self.side == OrderSide.BUY else tick.ask
+        if self.side == OrderSide.BUY:
+            if self.stop_loss_price is not None and mark <= self.stop_loss_price:
+                return "stop_loss"
+            if self.take_profit_price is not None and mark >= self.take_profit_price:
+                return "take_profit"
+        else:
+            if self.stop_loss_price is not None and mark >= self.stop_loss_price:
+                return "stop_loss"
+            if self.take_profit_price is not None and mark <= self.take_profit_price:
+                return "take_profit"
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +101,8 @@ class PaperExecutor(BaseExecutor):
                     "size_units": pos.size_units,
                     "entry_price": pos.entry_price,
                     "entry_time": pos.entry_time.isoformat(),
+                    "stop_loss_price": pos.stop_loss_price,
+                    "take_profit_price": pos.take_profit_price,
                 }
                 for sym, pos in self._positions.items()
             },
@@ -109,6 +128,16 @@ class PaperExecutor(BaseExecutor):
                     size_units=float(p["size_units"]),
                     entry_price=float(p["entry_price"]),
                     entry_time=datetime.fromisoformat(str(p["entry_time"])).astimezone(UTC),
+                    stop_loss_price=(
+                        float(p["stop_loss_price"])
+                        if p.get("stop_loss_price") is not None
+                        else None
+                    ),
+                    take_profit_price=(
+                        float(p["take_profit_price"])
+                        if p.get("take_profit_price") is not None
+                        else None
+                    ),
                 )
         self._logger.info(
             "paper_state_restored",
@@ -233,6 +262,31 @@ class PaperExecutor(BaseExecutor):
         )
         self._save_state()
         return order_id
+
+    def set_position_barriers(
+        self,
+        symbol: str,
+        *,
+        stop_loss_price: float | None = None,
+        take_profit_price: float | None = None,
+    ) -> None:
+        """Attach SL/TP barrier prices to an open virtual position and persist state."""
+        pos = self._positions.get(symbol)
+        if pos is None:
+            return
+        pos.stop_loss_price = stop_loss_price
+        pos.take_profit_price = take_profit_price
+        self._save_state()
+
+    async def check_barriers_for_tick(self, tick: Tick) -> str | None:
+        """Close the symbol position if `tick` hits its SL or TP barrier."""
+        pos = self._positions.get(tick.symbol)
+        if pos is None:
+            return None
+        hit = pos.check_barrier(tick)
+        if hit is not None:
+            self._close_symbol(tick.symbol, reason=hit)
+        return hit
 
     async def close_position(self, symbol: str, reason: str) -> None:
         self._close_symbol(symbol, reason=reason)
