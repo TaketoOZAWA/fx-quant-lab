@@ -76,6 +76,10 @@ warn_unused_configs = true
 mypy_path = "src"
 packages = ["fx_quant_lab"]
 
+[[tool.mypy.overrides]]
+module = ["lightgbm.*", "sklearn.*", "joblib.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

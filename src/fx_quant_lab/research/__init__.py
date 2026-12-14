@@ -8,6 +8,15 @@ from fx_quant_lab.research.backtest import (
     verify_no_lookahead,
 )
 from fx_quant_lab.research.metrics import PerformanceMetrics, TradeRecord
+from fx_quant_lab.research.ml_strategy import (
+    ML_FEATURE_COLUMNS,
+    LightGBMStrategy,
+    MLStrategyConfig,
+    MLTrainReport,
+    MLWalkForwardResult,
+    build_ml_features,
+    run_ml_walk_forward,
+)
 from fx_quant_lab.research.strategies import (
     MeanReversionZScoreStrategy,
     MovingAverageCrossStrategy,
@@ -22,10 +31,15 @@ from fx_quant_lab.research.walk_forward import (
 )
 
 __all__ = [
+    "ML_FEATURE_COLUMNS",
     "BacktestConfig",
     "BacktestEngine",
     "BacktestResult",
     "BaseStrategy",
+    "LightGBMStrategy",
+    "MLStrategyConfig",
+    "MLTrainReport",
+    "MLWalkForwardResult",
     "MeanReversionZScoreStrategy",
     "MovingAverageCrossStrategy",
     "PerformanceMetrics",
@@ -34,7 +48,9 @@ __all__ = [
     "WalkForwardAnalyzer",
     "WalkForwardFoldResult",
     "WalkForwardResult",
+    "build_ml_features",
     "infer_pip_size",
+    "run_ml_walk_forward",
     "train_test_split_bars",
     "verify_no_lookahead",
 ]
