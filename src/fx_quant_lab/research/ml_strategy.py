@@ -61,6 +61,7 @@ class MLStrategyConfig:
     subsample: float = 0.8
     colsample_bytree: float = 0.8
     random_state: int = 42
+    class_weight: str | None = "balanced"
     min_atr_pct: float = 0.0
     allowed_sessions: tuple[str, ...] | None = None
 
@@ -155,6 +156,7 @@ class LightGBMStrategy(BaseStrategy):
             min_child_samples=self._config.min_child_samples,
             subsample=self._config.subsample,
             colsample_bytree=self._config.colsample_bytree,
+            class_weight=self._config.class_weight,
             random_state=self._config.random_state,
             n_jobs=-1,
             verbose=-1,
