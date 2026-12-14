@@ -126,6 +126,9 @@ uv run --no-sync fx-quant-lab walk-forward --symbol USD_JPY --timeframe 1m --tra
 
 # 3. LightGBM 学習型戦略の学習と OOS バックテスト（要: uv sync --dev --extra research）
 uv run --no-sync fx-quant-lab train-ml --symbol USD_JPY --timeframe 15m --start 2025-12-14T00:00:00Z --end 2026-12-14T23:59:59Z --output-model logs/lgbm_usd_jpy_15m.joblib
+
+# 4. Optuna によるハイパーパラメータ・閾値の自動最適化（IS内部のみで探索 → 未知OOSで検証）
+uv run --no-sync fx-quant-lab optimize-ml --symbol USD_JPY --timeframe 1h --trials 25 --start 2025-12-14T00:00:00Z --end 2026-12-14T23:59:59Z --output-model logs/lgbm_opt_usd_jpy_1h.joblib
 ```
 
 ---
