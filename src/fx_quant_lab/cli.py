@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from fx_quant_lab.backfill import backfill_symbol_bars
 from fx_quant_lab.config import EnvSecrets, Settings, load_settings
 from fx_quant_lab.connectors.gmo_fx import GmoFxConnector
 from fx_quant_lab.execution import (
@@ -75,14 +76,30 @@ async def _cmd_collect(settings: Settings, duration_sec: float | None) -> None:
 async def _cmd_backfill(
     settings: Settings,
     *,
-    symbol: str,
+    symbol: str | None,
+    all_symbols: bool,
     timeframe: str,
-    start_raw: str,
-    end_raw: str,
+    start_raw: str | None,
+    end_raw: str | None,
+    days: int | None,
+    chunk_days: int,
+    skip_existing: bool,
 ) -> None:
-    logger = get_logger(__name__)
-    start_utc = _parse_utc_datetime(start_raw)
-    end_utc = _parse_utc_datetime(end_raw)
+    if days is not None:
+        end_utc = datetime.now(UTC)
+        start_utc = end_utc - timedelta(days=days)
+    elif start_raw is not None and end_raw is not None:
+        start_utc = _parse_utc_datetime(start_raw)
+        end_utc = _parse_utc_datetime(end_raw)
+    else:
+        raise ValueError("Specify either --days N or both --start and --end.")
+
+    if all_symbols:
+        target_symbols = list(settings.market_data.symbols)
+    elif symbol is not None:
+        target_symbols = [symbol]
+    else:
+        raise ValueError("Specify either --symbol SYMBOL or --all-symbols.")
 
     connector = GmoFxConnector(
         ws_config=settings.market_data.websocket,
@@ -90,16 +107,17 @@ async def _cmd_backfill(
     )
     store = _build_store(settings)
     try:
-        bars = await connector.fetch_historical_bars(symbol, timeframe, start_utc, end_utc)
-        written = store.write_bars(bars)
-        logger.info(
-            "backfill_completed",
-            symbol=symbol,
-            timeframe=timeframe,
-            start_utc=start_utc.isoformat(),
-            end_utc=end_utc.isoformat(),
-            bars_written=written,
-        )
+        for sym in target_symbols:
+            await backfill_symbol_bars(
+                connector,
+                store,
+                symbol=sym,
+                timeframe=timeframe,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                chunk_days=chunk_days,
+                skip_existing=skip_existing,
+            )
     finally:
         await connector.close()
 
@@ -301,10 +319,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_backfill = sub.add_parser("backfill", help="Backfill historical bars via REST API")
-    p_backfill.add_argument("--symbol", required=True, help="Symbol (e.g. USD_JPY)")
+    p_backfill.add_argument("--symbol", default=None, help="Symbol (e.g. USD_JPY)")
+    p_backfill.add_argument(
+        "--all-symbols",
+        action="store_true",
+        help="Backfill all symbols defined in config/settings.yaml",
+    )
     p_backfill.add_argument("--timeframe", default="1m", help="Timeframe (e.g. 1m, 5m, 1h)")
-    p_backfill.add_argument("--start", required=True, help="Start UTC ISO timestamp or date")
-    p_backfill.add_argument("--end", required=True, help="End UTC ISO timestamp or date")
+    p_backfill.add_argument("--start", default=None, help="Start UTC ISO timestamp or date")
+    p_backfill.add_argument("--end", default=None, help="End UTC ISO timestamp or date")
+    p_backfill.add_argument("--days", type=int, default=None, help="Backfill trailing N days")
+    p_backfill.add_argument("--chunk-days", type=int, default=7, help="Days per persisted chunk")
+    p_backfill.add_argument(
+        "--no-skip-existing",
+        action="store_true",
+        help="Re-fetch even if daily Parquet partitions already exist",
+    )
 
     p_import = sub.add_parser("import-csv", help="Import historical OHLC bars from CSV")
     p_import.add_argument("--path", type=Path, required=True, help="Path to CSV file")
@@ -366,15 +396,20 @@ def main(argv: list[str] | None = None) -> None:
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(_cmd_collect(settings, duration_sec=args.duration_sec))
     elif args.command == "backfill":
-        asyncio.run(
-            _cmd_backfill(
-                settings,
-                symbol=args.symbol,
-                timeframe=args.timeframe,
-                start_raw=args.start,
-                end_raw=args.end,
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(
+                _cmd_backfill(
+                    settings,
+                    symbol=args.symbol,
+                    all_symbols=args.all_symbols,
+                    timeframe=args.timeframe,
+                    start_raw=args.start,
+                    end_raw=args.end,
+                    days=args.days,
+                    chunk_days=args.chunk_days,
+                    skip_existing=not args.no_skip_existing,
+                )
             )
-        )
     elif args.command == "import-csv":
         _cmd_import_csv(
             settings,
