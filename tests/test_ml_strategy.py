@@ -104,3 +104,37 @@ def test_ml_walk_forward_retrains_per_fold_without_leakage() -> None:
     assert len(wfa.fold_reports) == 2
     assert wfa.oos_equity_curve.height == 300
     assert wfa.last_strategy.is_fitted is True
+
+
+def test_lgbm_regime_filters_suppress_disallowed_sessions_and_low_atr() -> None:
+    bars = _make_bars(500)
+    cfg = MLStrategyConfig(
+        horizon_bars=5,
+        buy_threshold=0.51,
+        sell_threshold=0.49,
+        n_estimators=40,
+        min_child_samples=20,
+        min_atr_pct=0.0001,
+        allowed_sessions=("Tokyo",),
+    )
+    strat = LightGBMStrategy(cfg)
+    strat.fit(bars.slice(0, 350))
+    test_df = bars.slice(350)
+    assert verify_no_lookahead(strat, test_df) is True
+
+    out = strat.generate_signals(test_df)
+    # Any non-Tokyo row (UTC hour >= 7) must have signal == 0
+    non_tokyo = out.filter(pl.col("timestamp").dt.hour() >= 7)
+    assert non_tokyo["signal"].abs().sum() == 0
+
+    # Extreme min_atr_pct must suppress all signals
+    strict_strat = LightGBMStrategy(
+        MLStrategyConfig(
+            horizon_bars=5,
+            buy_threshold=0.51,
+            sell_threshold=0.49,
+            min_atr_pct=1.0,
+        ),
+        model=strat._model,
+    )
+    assert strict_strat.generate_signals(test_df)["signal"].abs().sum() == 0

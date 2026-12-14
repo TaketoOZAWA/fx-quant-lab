@@ -12,6 +12,7 @@ import numpy as np
 import polars as pl
 from sklearn.metrics import roc_auc_score
 
+from fx_quant_lab.research.analytics import classify_fx_session
 from fx_quant_lab.research.backtest import BacktestConfig, BacktestEngine
 from fx_quant_lab.research.features import (
     add_atr,
@@ -60,6 +61,8 @@ class MLStrategyConfig:
     subsample: float = 0.8
     colsample_bytree: float = 0.8
     random_state: int = 42
+    min_atr_pct: float = 0.0
+    allowed_sessions: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +212,19 @@ class LightGBMStrategy(BaseStrategy):
                 np.where(p_up <= self._config.sell_threshold, -1, 0),
             ).astype(np.int8)
             signals[valid_mask] = sig_valid
+
+        # Apply causal regime filters derived from post-trade analytics
+        if self._config.min_atr_pct > 0.0:
+            atr_pct = feat_df["atr_14_pct"].fill_null(0.0).to_numpy().astype(np.float64)
+            signals = np.where(atr_pct >= self._config.min_atr_pct, signals, 0).astype(np.int8)
+
+        if self._config.allowed_sessions is not None:
+            allowed = frozenset(self._config.allowed_sessions)
+            sess_ok = np.array(
+                [classify_fx_session(ts) in allowed for ts in feat_df["timestamp"].to_list()],
+                dtype=bool,
+            )
+            signals = np.where(sess_ok, signals, 0).astype(np.int8)
 
         return feat_df.with_columns(
             pl.Series("p_up", probs, dtype=pl.Float64),

@@ -5,13 +5,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import optuna
 import polars as pl
 
 from fx_quant_lab.research.backtest import BacktestConfig, BacktestEngine
 from fx_quant_lab.research.metrics import PerformanceMetrics
-from fx_quant_lab.research.ml_strategy import LightGBMStrategy, MLStrategyConfig, MLTrainReport
+from fx_quant_lab.research.ml_strategy import (
+    LightGBMStrategy,
+    MLStrategyConfig,
+    MLTrainReport,
+    build_ml_features,
+)
 from fx_quant_lab.research.walk_forward import train_test_split_bars
+
+_SESSION_PROFILES: dict[str, tuple[str, ...] | None] = {
+    "all": None,
+    "tokyo_london": ("Tokyo", "London"),
+    "tokyo_london_overlap": ("Tokyo", "London", "NY_Overlap"),
+    "non_offhours": ("Tokyo", "London", "NY_Overlap", "NY"),
+}
 
 
 @dataclass(slots=True)
@@ -52,9 +65,20 @@ def optimize_lgbm_strategy(
     bt_engine = BacktestEngine(bt_cfg)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
+    # Pre-compute causal ATR quantiles strictly from inner_train (zero leakage)
+    inner_atr_arr = (
+        build_ml_features(inner_train_df)["atr_14_pct"].drop_nulls().to_numpy().astype(np.float64)
+    )
+    atr_quantiles = {
+        q: float(np.quantile(inner_atr_arr, q)) if inner_atr_arr.size >= 10 else 0.0
+        for q in (0.0, 0.25, 0.35, 0.50)
+    }
+
     def _objective(trial: optuna.Trial) -> float:
         horizon = trial.suggest_categorical("horizon_bars", [4, 6, 8, 12, 18, 24])
         buy_th = trial.suggest_float("buy_threshold", 0.53, 0.68, step=0.01)
+        atr_q = float(trial.suggest_categorical("min_atr_quantile", [0.0, 0.25, 0.35, 0.50]))
+        sess_key = str(trial.suggest_categorical("session_profile", list(_SESSION_PROFILES.keys())))
         cfg = MLStrategyConfig(
             horizon_bars=int(horizon),
             buy_threshold=float(buy_th),
@@ -66,6 +90,8 @@ def optimize_lgbm_strategy(
             subsample=trial.suggest_float("subsample", 0.6, 0.95, step=0.05),
             colsample_bytree=trial.suggest_float("colsample_bytree", 0.6, 0.95, step=0.05),
             random_state=seed,
+            min_atr_pct=atr_quantiles[atr_q],
+            allowed_sessions=_SESSION_PROFILES[sess_key],
         )
 
         # Purge tail of inner_train by `horizon` bars to prevent label overlap with inner_val
@@ -92,6 +118,8 @@ def optimize_lgbm_strategy(
 
     bp: dict[str, Any] = study.best_params
     buy_th = float(bp["buy_threshold"])
+    best_atr_q = float(bp["min_atr_quantile"])
+    best_sess_key = str(bp["session_profile"])
     best_cfg = MLStrategyConfig(
         horizon_bars=int(bp["horizon_bars"]),
         buy_threshold=buy_th,
@@ -103,6 +131,8 @@ def optimize_lgbm_strategy(
         subsample=float(bp["subsample"]),
         colsample_bytree=float(bp["colsample_bytree"]),
         random_state=seed,
+        min_atr_pct=atr_quantiles[best_atr_q],
+        allowed_sessions=_SESSION_PROFILES[best_sess_key],
     )
 
     # Fit final model on purged IS window and evaluate once on untouched OOS
